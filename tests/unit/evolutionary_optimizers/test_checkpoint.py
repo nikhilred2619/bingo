@@ -921,3 +921,37 @@ def test_custom_generator_restores_with_regression_input_dimension(
     island._generator = _CustomGenerator(island._generator)
     restored.load_from_file(checkpoint_file)
     assert archipelago_state(restored) == archipelago_state(source)
+
+
+def _drop_predictor_population(arrays):
+    for key in [k for k in arrays if k.startswith(PRED)]:
+        arrays.pop(key)
+
+
+@pytest.mark.parametrize("edit_arrays, edit_metadata, message", [
+    (lambda a: a.__setitem__("optimizer.active_predictor_values",
+                             a["optimizer.active_predictor_values"][:3]),
+     None, "active_predictor_values' has shape"),
+    (lambda a: a.__setitem__("optimizer.active_predictor_values",
+                             np.r_[a["optimizer.active_predictor_values"], 0]),
+     None, "active_predictor_values' has shape"),
+    (_drop_predictor_population,
+     lambda m: m["state"]["predictor_island"]["population"].update(
+         count=0, kind=None),
+     "no fitness predictors"),
+])
+def test_inconsistent_predictor_state_is_rejected(checkpoint_file, edit_arrays,
+                                                  edit_metadata, message):
+    np.random.seed(25)
+    source = make_fp_island()
+    source.evolve(2)
+    source.dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_metadata=edit_metadata,
+             edit_arrays=edit_arrays)
+    np.random.seed(26)
+    target = make_fp_island()
+    target.evolve(1)
+    before = fp_island_state(target)
+    with pytest.raises(CheckpointError, match=message):
+        target.load_from_file(checkpoint_file)
+    assert fp_island_state(target) == before

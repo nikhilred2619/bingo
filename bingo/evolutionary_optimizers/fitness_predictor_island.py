@@ -371,7 +371,7 @@ class FitnessPredictorIsland(Island):
             raise CheckpointError("Checkpoint trainer index is out of range")
         active_key = f"{prefix}.active_predictor_values"
         active_values = int_array(
-            get_array(arrays, active_key, "iu", (None,)),
+            get_array(arrays, active_key, "iu", (self._predictor_size,)),
             active_key,
             minimum=0,
             maximum=self._full_data_size - 1,
@@ -407,13 +407,13 @@ class FitnessPredictorIsland(Island):
         return restore
 
     def _check_predictor_genomes(self, predictor_state, arrays, prefix):
-        """Every predictor genome must hold `predictor_size` integer indices
-        into the training data"""
+        """There must be predictors, and every predictor genome must hold
+        `predictor_size` integer indices into the training data"""
         count = get_value(
             get_value(predictor_state, "population", dict), "count", int, minimum=0
         )
         if count == 0:
-            return
+            raise CheckpointError("Checkpoint has no fitness predictors")
         values = get_array(
             arrays, f"{prefix}.values", "iu", (count * self._predictor_size,)
         )
