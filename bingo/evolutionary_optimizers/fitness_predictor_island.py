@@ -342,15 +342,19 @@ class FitnessPredictorIsland(Island):
             get_value(state, "full_data_size", int),
             self._full_data_size,
         )
-        warn_if_different(
+        error_if_different(
             "fitness predictor size",
-            get_value(state, "predictor_size", int),
+            get_value(state, "predictor_size", int, minimum=0),
             self._predictor_size,
+        )
+        predictor_state = get_value(state, "predictor_island", dict)
+        self._check_predictor_genomes(
+            predictor_state, arrays, f"{prefix}.predictor_island.population"
         )
         trainer_state = get_value(state, "trainers", dict)
         warn_if_different(
             "trainer population size",
-            get_value(trainer_state, "count", int),
+            get_value(trainer_state, "count", int, minimum=0),
             self._trainer_population_size,
         )
         template = self._template_individual()
@@ -376,9 +380,7 @@ class FitnessPredictorIsland(Island):
         point_eval_count = get_value(state, "point_eval_count", int, minimum=0)
 
         restore_predictor_island = self._predictor_island._unpack_state(
-            get_value(state, "predictor_island", dict),
-            arrays,
-            f"{prefix}.predictor_island",
+            predictor_state, arrays, f"{prefix}.predictor_island"
         )
         restore_island = super()._unpack_state(state, arrays, prefix)
         restore_predicted_hof = unpack_hall_of_fame(
@@ -403,3 +405,20 @@ class FitnessPredictorIsland(Island):
             self._fitness_function.training_data = training_subset
 
         return restore
+
+    def _check_predictor_genomes(self, predictor_state, arrays, prefix):
+        """Every predictor genome must hold `predictor_size` integer indices
+        into the training data"""
+        count = get_value(
+            get_value(predictor_state, "population", dict), "count", int, minimum=0
+        )
+        if count == 0:
+            return
+        values = get_array(
+            arrays, f"{prefix}.values", "iu", (count * self._predictor_size,)
+        )
+        offsets = get_array(arrays, f"{prefix}.value_offsets", "iu", (count + 1,))
+        if np.any(offsets != np.arange(count + 1) * self._predictor_size):
+            raise CheckpointError("Checkpoint fitness predictors have the wrong length")
+        int_array(values, f"{prefix}.values", minimum=0,
+                  maximum=self._full_data_size - 1)

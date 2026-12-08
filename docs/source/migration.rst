@@ -99,8 +99,12 @@ number of islands in a ``SerialArchipelago`` or a different chromosome type)
 raise a ``CheckpointError``.  AGraph checkpoints can be restored with either
 the Python or the C++ backend, whichever wrote them.  Restoring AGraph
 individuals that reference input variables requires an input dimension from
-the rebuilt optimizer (an ``AGraphGenerator``'s ``component_generator``);
-otherwise a ``CheckpointError`` is raised.  Pickle-based checkpoints from
+the rebuilt optimizer itself, never from the checkpoint: the
+``component_generator`` of an ``AGraphGenerator`` and/or the ``X`` of a
+regression fitness function (``ExplicitRegression``, ``ImplicitRegression`` or
+custom regression), using the smaller when both are available.  With a custom
+generator and a fitness function that exposes neither, such individuals are
+rejected with a ``CheckpointError``.  Pickle-based checkpoints from
 earlier versions are rejected.
 
 When a ``ParallelArchipelago`` checkpoint is restored with a different number

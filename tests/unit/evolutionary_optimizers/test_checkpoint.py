@@ -5,6 +5,7 @@
 import json
 import os
 import pickle
+import warnings
 
 import numpy as np
 import pytest
@@ -268,7 +269,7 @@ def test_agraph_individual_details_survive_backend_change(
     individuals[3].fit_set = False
     metadata, arrays = pack_individuals(individuals, "test")
     assert all(not a.dtype.hasobject for a in arrays.values())
-    assert arrays["test.has_fitted_constants"].tolist() == \
+    assert arrays["test.has_simplified_constants"].tolist() == \
         [True, False, False, False]
     assert arrays["test.integers"].size > 0
 
@@ -300,8 +301,9 @@ def test_hall_of_fame_order_keys_and_ties_are_preserved(checkpoint_file):
     restored = make_island(hall_of_fame=HallOfFame(
         6, key_function=lambda indv: -indv.fitness))
     restored.load_from_file(checkpoint_file)
-    assert hof_state(restored.hall_of_fame) == hof_state(island.hall_of_fame)
-    assert len(restored.hall_of_fame) == 7
+    members, keys = hof_state(island.hall_of_fame)
+    assert len(island.hall_of_fame) == 7
+    assert hof_state(restored.hall_of_fame) == (members[:6], keys[:6])
 
 
 def test_pareto_front_is_preserved(checkpoint_file):
@@ -467,7 +469,7 @@ def _rewrite(file_name, edit_metadata=None, edit_arrays=None):
     (lambda m: m.update(format="other"), "not a bingo checkpoint"),
     (lambda m: m.pop("state"), "missing 'state'"),
     (lambda m: m["state"].update(generational_age="3"), "invalid value"),
-    (lambda m: m["state"]["population"].update(count=-1), "negative"),
+    (lambda m: m["state"]["population"].update(count=-1), "invalid value"),
 ])
 def test_malformed_metadata_is_rejected(checkpoint_file, edit_metadata,
                                         message):
@@ -632,7 +634,13 @@ def test_variables_need_input_dimension_from_optimizer(checkpoint_file,
     restored = make_agraph_archipelago(load_backend, seed=8, num_islands=1)
     island = restored.islands[0]
     island._generator = _CustomGenerator(island._generator)
-    with pytest.raises(CheckpointError, match="input dimension could not"):
+    # the regression fitness function's X (1 column) bounds the variables
+    with pytest.raises(CheckpointError, match="beyond the current optimizer"):
+        restored.load_from_file(checkpoint_file)
+
+    island._ea.evaluation.fitness_function = DistanceToAverage(np.ones(3))
+    with pytest.warns(CheckpointWarning, match="fitness function"), \
+            pytest.raises(CheckpointError, match="input dimension could not"):
         restored.load_from_file(checkpoint_file)
 
 
@@ -724,7 +732,7 @@ def test_failed_load_leaves_fitness_predictor_island_unchanged(
     np.random.seed(17)
     make_fp_island().dump_to_file(checkpoint_file)
     _rewrite(checkpoint_file, edit_arrays=_drop(
-        "optimizer.predicted_hall_of_fame.keys"))
+        "optimizer.trainer_true_fitness"))
     np.random.seed(18)
     target = make_fp_island()
     target.evolve(2)
@@ -751,3 +759,165 @@ def test_mixed_value_types_restore_equal_values(checkpoint_file):
     assert restored.population[0].values == [1, 1, 0, 0, 3]
     assert restored.population[1].values[0] == 0.5
     assert np.isnan(restored.population[1].values[1])
+
+
+# --------------------------------------------------------------------------- #
+#  PR #97 review regressions                                                   #
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("load_backend", BACKENDS)
+@pytest.mark.parametrize("save_backend", BACKENDS)
+def test_constants_survive_clear_fit(save_backend, load_backend):
+    agraph.set_backend(save_backend)
+    expression = agraph.get_expression_class()("X0 + 1.0")
+    expression.commit_fit([2.0])
+    expression.clear_fit()
+    original = EvolvableExpression(expression)
+    metadata, arrays = pack_individuals([original], "p")
+
+    agraph.set_backend(load_backend)
+    template = EvolvableExpression(agraph.get_expression_class()("X0"))
+    restored = unpack_individuals(metadata, arrays, "p", template,
+                                  input_dimension=1)[0].expression
+    x = np.linspace(-1, 1, 10).reshape(-1, 1)
+    assert tuple(restored.constants) == (2.0,)
+    assert restored.is_fitted == expression.is_fitted
+    np.testing.assert_array_equal(restored.predict(x), expression.predict(x))
+    y = 3.0 + x[:, 0]
+    restored.fit(x, y)
+    expression.fit(x, y)
+    np.testing.assert_allclose(restored.constants, expression.constants)
+
+
+@pytest.mark.parametrize("load_backend", BACKENDS)
+@pytest.mark.parametrize("repeated_offset", [False, True])
+def test_empty_command_stacks_are_rejected(load_backend, repeated_offset):
+    agraph.set_backend(load_backend)
+    individual = EvolvableExpression(agraph.get_expression_class()("X0 + 1.0"))
+    individual.expression.commit_fit([2.0])
+    metadata, arrays = pack_individuals([individual, individual.copy()], "p")
+    first = int(arrays["p.command_offsets"][1])
+    if repeated_offset:  # second individual empty inside a packed population
+        arrays["p.commands"] = arrays["p.commands"][:first]
+        arrays["p.command_offsets"] = np.array([0, first, first])
+    else:
+        arrays["p.commands"] = arrays["p.commands"][first:]
+        arrays["p.command_offsets"] = np.array([0, 0, first])
+    with pytest.raises(CheckpointError, match="empty command stack"):
+        unpack_individuals(metadata, arrays, "p", individual, input_dimension=1)
+
+
+def test_predictor_size_mismatch_is_an_error(checkpoint_file):
+    np.random.seed(20)
+    make_fp_island().dump_to_file(checkpoint_file)
+    np.random.seed(20)
+    target = make_fp_island()
+    target._predictor_size = 30
+    before = fp_island_state(target)
+    with pytest.raises(CheckpointError, match="fitness predictor size"):
+        target.load_from_file(checkpoint_file)
+    assert fp_island_state(target) == before
+
+
+PRED = "optimizer.predictor_island.population."
+
+
+def _edit_predictors(edit):
+    def apply(arrays):
+        arrays[PRED + "values"] = edit(arrays[PRED + "values"].copy())
+    return apply
+
+
+def _set_value(index, value):
+    def edit(values):
+        values[index] = value
+        return values
+    return edit
+
+
+@pytest.mark.parametrize("edit_arrays, message", [
+    (_edit_predictors(_set_value(-1, 200)), "out of range"),
+    (_edit_predictors(_set_value(5, -1)), "out of range"),
+    (_edit_predictors(lambda v: v.astype(float)), "invalid dtype"),
+    (_edit_predictors(lambda v: v.astype(bool)), "invalid dtype"),
+    (lambda a: (a.__setitem__(PRED + "values", a[PRED + "values"][:-1]),
+                a.__setitem__(PRED + "value_offsets",
+                              np.r_[a[PRED + "value_offsets"][:-1],
+                                    a[PRED + "value_offsets"][-1] - 1])),
+     "shape|wrong length"),
+])
+def test_invalid_predictor_genomes_are_rejected(checkpoint_file, edit_arrays,
+                                                message):
+    np.random.seed(21)
+    source = make_fp_island()
+    source.evolve(2)
+    source.dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_arrays=edit_arrays)
+    np.random.seed(22)
+    target = make_fp_island()
+    before = fp_island_state(target)
+    with pytest.raises(CheckpointError, match=message):
+        target.load_from_file(checkpoint_file)
+    assert fp_island_state(target) == before
+
+
+def test_hall_of_fame_keys_follow_rebuilt_key_function(checkpoint_file):
+    np.random.seed(23)
+    island = make_island(hall_of_fame=HallOfFame(5))
+    island.evolve(4)
+    island.dump_to_file(checkpoint_file)
+    with np.load(checkpoint_file, allow_pickle=False) as npz_file:
+        assert not any(key.endswith(".keys") for key in npz_file.files)
+
+    restored = make_island(hall_of_fame=HallOfFame(
+        3, key_function=lambda indv: -indv.fitness))
+    with pytest.warns(CheckpointWarning, match="hall of fame size"):
+        restored.load_from_file(checkpoint_file)
+    hall_of_fame = restored.hall_of_fame
+    expected = sorted(-indv.fitness for indv in island.hall_of_fame)[:3]
+    assert hall_of_fame._keys == expected
+    assert [-indv.fitness for indv in hall_of_fame] == expected
+    assert len(hall_of_fame) == 3
+
+
+def test_corrupted_archives_raise_checkpoint_error(tmp_path):
+    file_name = str(tmp_path / "checkpoint.npz")
+    make_island().dump_to_file(file_name)
+    with open(file_name, "rb") as checkpoint:
+        contents = bytearray(checkpoint.read())
+    rng = np.random.default_rng(0)
+    flipped = str(tmp_path / "flipped.npz")
+    for _ in range(400):
+        corrupted = bytearray(contents)
+        position = int(rng.integers(4, len(corrupted)))
+        corrupted[position] ^= 1 << int(rng.integers(8))
+        with open(flipped, "wb") as checkpoint:
+            checkpoint.write(corrupted)
+        try:
+            read_checkpoint(flipped)
+        except CheckpointError:
+            pass
+
+
+def test_negative_count_fails_before_warning(checkpoint_file):
+    make_island().dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_metadata=lambda m: m["state"][
+        "population"].update(count=-1))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CheckpointWarning)
+        with pytest.raises(CheckpointError, match="'count'"):
+            make_island().load_from_file(checkpoint_file)
+
+
+@pytest.mark.parametrize("load_backend", BACKENDS)
+def test_custom_generator_restores_with_regression_input_dimension(
+        checkpoint_file, load_backend):
+    np.random.seed(24)
+    source = make_agraph_archipelago("python", seed=7, num_islands=1)
+    source.evolve(2)
+    source.dump_to_file(checkpoint_file)
+    restored = make_agraph_archipelago(load_backend, seed=8, num_islands=1)
+    island = restored.islands[0]
+    island._generator = _CustomGenerator(island._generator)
+    restored.load_from_file(checkpoint_file)
+    assert archipelago_state(restored) == archipelago_state(source)

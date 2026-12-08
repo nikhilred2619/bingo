@@ -17,7 +17,6 @@ Python or the C++ AGraph backend regardless of which backend wrote it.
 import json
 import numbers
 import warnings
-import zipfile
 
 import numpy as np
 
@@ -27,7 +26,6 @@ FORMAT_VERSION = 1
 _METADATA_KEY = "metadata"
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06")
 _SIMPLIFICATIONS = ("cas", "reduce")
-_MULTIPLE_VALUE_KINDS = ("MultipleValueChromosome", "MultipleFloatChromosome")
 _AGRAPH_KIND = "EvolvableExpression"
 _INT64 = np.iinfo(np.int64)
 _INT32 = np.iinfo(np.int32)
@@ -104,7 +102,8 @@ def read_checkpoint(filename):
     try:
         with np.load(filename, allow_pickle=False) as npz_file:
             arrays = {key: npz_file[key] for key in npz_file.files}
-    except (ValueError, OSError, EOFError, KeyError, zipfile.BadZipFile) as err:
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        # corrupted archives raise many types (zipfile, zlib, ValueError, ...)
         raise CheckpointError(f"Could not read checkpoint '{filename}': {err}") from err
 
     for key, value in arrays.items():
@@ -323,15 +322,15 @@ def _pack_expressions(expressions, metadata, arrays):
     integers = [np.asarray(e.raw_integers, dtype=np.int64) for e in expressions]
     fit_attempted = np.array([e.is_fitted for e in expressions], dtype=bool)
 
-    # Fitted constants live in the simplified layer.  As in both backends'
-    # own serialization, they are only stored when fitting moved them away
-    # from the raw constants.
-    fitted = []
-    for expr, attempted, raw in zip(expressions, fit_attempted, constants):
-        simplified = tuple(expr.constants) if attempted else ()
-        fitted.append(
-            np.asarray(simplified, dtype=np.float64)
-            if simplified and simplified != tuple(raw)
+    # Simplified constants (e.g., from fitting or commit_fit) are stored when
+    # they differ from the raw constants, whether or not a fit is current:
+    # clear_fit() keeps them, and they determine predictions.
+    simplified = []
+    for expr, raw in zip(expressions, constants):
+        values = tuple(expr.constants)
+        simplified.append(
+            np.asarray(values, dtype=np.float64)
+            if values and values != tuple(raw)
             else None
         )
 
@@ -345,10 +344,12 @@ def _pack_expressions(expressions, metadata, arrays):
     arrays["integer_offsets"] = _offsets([len(i) for i in integers])
     arrays["integers"] = np.concatenate(integers)
     arrays["fit_attempted"] = fit_attempted
-    arrays["has_fitted_constants"] = np.array([f is not None for f in fitted], dtype=bool)
-    fitted = [np.empty(0) if f is None else f for f in fitted]
-    arrays["fitted_constant_offsets"] = _offsets([len(f) for f in fitted])
-    arrays["fitted_constants"] = np.concatenate(fitted).astype(np.float64)
+    arrays["has_simplified_constants"] = np.array(
+        [c is not None for c in simplified], dtype=bool
+    )
+    simplified = [np.empty(0) if c is None else c for c in simplified]
+    arrays["simplified_constant_offsets"] = _offsets([len(c) for c in simplified])
+    arrays["simplified_constants"] = np.concatenate(simplified).astype(np.float64)
     arrays["simplification"] = np.array(
         [_SIMPLIFICATIONS.index(e.simplification) for e in expressions], dtype=np.uint8
     )
@@ -453,13 +454,15 @@ def _unpack_expressions(metadata, get, count, template, input_dimension):
     constants = get("constants", "f", (None,))
     integers = int_array(get("integers", "iu", (None,)), "integers",
                          minimum=int(_INT32.min), maximum=int(_INT32.max))
-    fitted = get("fitted_constants", "f", (None,))
+    simplified = get("simplified_constants", "f", (None,))
     command_offsets = _get_offsets_from(get, "command_offsets", count, len(commands))
     constant_offsets = _get_offsets_from(get, "constant_offsets", count, len(constants))
     integer_offsets = _get_offsets_from(get, "integer_offsets", count, len(integers))
-    fitted_offsets = _get_offsets_from(get, "fitted_constant_offsets", count, len(fitted))
+    simplified_offsets = _get_offsets_from(
+        get, "simplified_constant_offsets", count, len(simplified)
+    )
     fit_attempted = get("fit_attempted", "b", (count,))
-    has_fitted = get("has_fitted_constants", "b", (count,))
+    has_simplified = get("has_simplified_constants", "b", (count,))
     propagate = get("propagate_constants", "b", (count,))
     simplification = int_array(get("simplification", "u", (count,)), "simplification",
                                maximum=len(_SIMPLIFICATIONS) - 1)
@@ -470,8 +473,11 @@ def _unpack_expressions(metadata, get, count, template, input_dimension):
             raise CheckpointError("Checkpoint AGraph variable schemas are invalid")
     variable_index = int_array(get("variable_index", "i", (count,)), "variable_index",
                                minimum=-1, maximum=len(schemas) - 1)
-    if np.any(~has_fitted & (np.diff(fitted_offsets) != 0)):
-        raise CheckpointError("Checkpoint AGraph fitted constants are inconsistent")
+    if np.any(~has_simplified & (np.diff(simplified_offsets) != 0)):
+        raise CheckpointError("Checkpoint AGraph simplified constants are inconsistent")
+    # 2. empty stacks (including repeated offsets) cannot be simplified safely
+    if np.any(np.diff(command_offsets) == 0):
+        raise CheckpointError("Checkpoint AGraph has an empty command stack")
 
     # Variable indices are bounded by the input dimension of the rebuilt
     # optimizer; a checkpointed variable schema can only tighten the bound.
@@ -481,8 +487,8 @@ def _unpack_expressions(metadata, get, count, template, input_dimension):
             raise CheckpointError(
                 "Cannot restore AGraph individuals that reference input variables: "
                 "the input dimension could not be established from the current "
-                "optimizer (its generator has no component_generator."
-                "input_x_dimension)"
+                "optimizer (neither its generator's component_generator."
+                "input_x_dimension nor its regression fitness function's X)"
             )
     variable_limit = np.full(count, input_dimension)
     schema_lengths = np.array([len(schema) for schema in schemas] + [input_dimension])
@@ -500,11 +506,13 @@ def _unpack_expressions(metadata, get, count, template, input_dimension):
         expr.raw_command_array = commands[command_offsets[i]:command_offsets[i + 1]].copy()
         expr.raw_constants = constants[constant_offsets[i]:constant_offsets[i + 1]].tolist()
         expr.raw_integers = integers[integer_offsets[i]:integer_offsets[i + 1]].tolist()
-        if has_fitted[i]:
-            fitted_constants = fitted[fitted_offsets[i]:fitted_offsets[i + 1]].tolist()
-            if len(fitted_constants) != len(expr.constants):
-                raise CheckpointError("Checkpoint AGraph fitted constants have the wrong length")
-            expr.constants = fitted_constants
+        if has_simplified[i]:
+            values = simplified[simplified_offsets[i]:simplified_offsets[i + 1]].tolist()
+            if len(values) != len(expr.constants):
+                raise CheckpointError(
+                    "Checkpoint AGraph simplified constants have the wrong length"
+                )
+            expr.constants = values
         # pylint: disable=protected-access
         expr._set_fit_attempted(bool(fit_attempted[i]))
         individuals.append(EvolvableExpression(expr))
@@ -575,12 +583,11 @@ def validate_command_arrays(commands, offsets, num_constants, num_integers, num_
 
 
 def pack_hall_of_fame(hall_of_fame, prefix):
-    """Pack a hall of fame (or Pareto front) and its ordering keys"""
+    """Pack a hall of fame (or Pareto front); keys are recomputed on load"""
     if hall_of_fame is None:
         return None, {}
     # pylint: disable=protected-access
     members_meta, arrays = pack_individuals(list(hall_of_fame), f"{prefix}.members")
-    arrays[f"{prefix}.keys"] = np.array(hall_of_fame._keys, dtype=np.float64)
     metadata = {
         "type": type_name(hall_of_fame),
         "max_size": hall_of_fame._max_size,
@@ -613,10 +620,18 @@ def unpack_hall_of_fame(hall_of_fame, metadata, arrays, prefix, template,
     members_meta = get_value(metadata, "members", dict)
     members = unpack_individuals(members_meta, arrays, f"{prefix}.members", template,
                                  input_dimension)
-    keys = [float(k) for k in get_array(arrays, f"{prefix}.keys", "f", (len(members),))]
-    max_size = hall_of_fame._max_size
-    if max_size is not None and max_size != saved_max_size:  # keep the best that fit
-        members, keys = members[:max_size], keys[:max_size]
+    # Order with the current key function (as HallOfFame does); members it
+    # would not admit (NaN key) are skipped and the configured size applies.
+    try:
+        keys = [float(hall_of_fame._key_func(member)) for member in members]
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        raise CheckpointError(f"Cannot compute hall of fame keys: {err}") from err
+    order = sorted((i for i, key in enumerate(keys) if not np.isnan(key)),
+                   key=keys.__getitem__)
+    if hall_of_fame._max_size is not None:
+        order = order[:hall_of_fame._max_size]
+    members = [members[i] for i in order]
+    keys = [keys[i] for i in order]
 
     def restore():
         hall_of_fame.clear()

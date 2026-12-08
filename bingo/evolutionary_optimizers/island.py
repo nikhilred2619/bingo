@@ -210,7 +210,9 @@ class Island(EvolutionaryOptimizer):
         )
         pop_state = get_value(state, "population", dict)
         warn_if_different(
-            "population size", get_value(pop_state, "count", int), len(self.population)
+            "population size",
+            get_value(pop_state, "count", int, minimum=0),
+            len(self.population),
         )
         template = self._template_individual()
         population = unpack_individuals(
@@ -234,5 +236,22 @@ class Island(EvolutionaryOptimizer):
         return restore
 
     def _input_dimension(self):
+        # pylint: disable=import-outside-toplevel,protected-access
+        from ..symbolic_regression._expression_regression_objective import (
+            _ExpressionRegressionObjective,
+        )
+
+        # Only the rebuilt optimizer's own configuration is trusted here: the
+        # generator's input dimension and the regression objective's X.  When
+        # both are known, the smaller one bounds safe variable indices.
+        dimensions = []
         component_generator = getattr(self._generator, "component_generator", None)
-        return getattr(component_generator, "input_x_dimension", None)
+        generator_dimension = getattr(component_generator, "input_x_dimension", None)
+        if generator_dimension is not None:
+            dimensions.append(int(generator_dimension))
+        fitness_function = self._ea.evaluation.fitness_function
+        if isinstance(fitness_function, _ExpressionRegressionObjective):
+            x = getattr(fitness_function._objective_data, "X", None)
+            if isinstance(x, np.ndarray) and x.ndim == 2:
+                dimensions.append(x.shape[1])
+        return min(dimensions) if dimensions else None
